@@ -118,6 +118,9 @@ Changes, Commits, Stashes, File History, and the branch in the status bar are it
 another to switch; opening a file switches to its repository too. The explorer marks, change
 markers, and conflicts work in all of them.
 
+In a workspace of several folders (extension API 2.6), Git looks in each folder
+you trust the same way, so each folder's repository is listed under **Repositories**.
+
 ## Blame
 
 Who last changed the line the cursor is on shows in faint text after it (the commit's message,

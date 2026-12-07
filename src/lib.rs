@@ -164,8 +164,11 @@ enum Pending {
 
 #[derive(Default)]
 struct State {
-  /// The open folder, if Git can work on it (it's trusted).
+  /// The first open folder Git can work on (it's trusted).
   folder: Option<String>,
+  /// Every open folder Git can work on, the first one too (Flareite ADR
+  /// 0063).
+  folders: Vec<String>,
   repository: Option<Repository>,
   watches: Vec<u64>,
   /// Programs running, by process id.
@@ -387,6 +390,7 @@ fn clear_output() {
 fn start() {
   let (watches, jobs) = with_state(|state| {
     state.folder = None;
+    state.folders.clear();
     state.repository = None;
     state.status = None;
     state.repos.clear();
@@ -411,14 +415,22 @@ fn start() {
   }
   clear_output();
 
-  let Some(folder) = workspace::folder() else {
+  // Every open folder Git can work on (a workspace's too): the first holds
+  // what addresses are relative to; the others' repositories are added.
+  let folders = workspace::folders();
+  if folders.is_empty() {
     welcome(
       "Open a folder to use Git, or clone a repository.",
       &[("Clone Repository", "flareite.git.clone")],
     );
     return;
-  };
-  if !folder.trusted {
+  }
+  let trusted: Vec<String> = folders
+    .into_iter()
+    .filter(|folder| folder.trusted)
+    .map(|folder| folder.path)
+    .collect();
+  let Some(path) = trusted.first().cloned() else {
     // Git runs code from the repository (hooks, configured programs).
     log(
       LogLevel::Info,
@@ -430,76 +442,42 @@ fn start() {
       &[("Trust Folder", "flareite.git.trust")],
     );
     return;
-  }
-  let path = folder.path;
-  with_state(|state| state.folder = Some(path.clone()));
-  // Watch the folder in any case: `git init`, or a clone into it, makes it
-  // a repository.
-  watch(&path);
-
-  let found = run_git(
-    &args(&["rev-parse", "--show-toplevel", "--absolute-git-dir"]),
-    &options(&path),
-  );
-  let output = match found {
-    Ok(output) => output,
-    Err(ProcessError::NotFound(reason)) => return report_missing(&reason),
-    Err(error) => {
-      log(LogLevel::Warn, &format!("git rev-parse failed: {error:?}"));
-      return;
-    }
   };
-  let text = String::from_utf8_lossy(&output.stdout);
-  let mut lines = text.lines();
-  let top = match (output.exit_code, lines.next(), lines.next()) {
-    (Some(0), Some(root), Some(git_dir)) => Some(Repository {
-      root: platform_path(root.trim(), &path),
-      git_dir: platform_path(git_dir.trim(), &path),
-    }),
-    _ => {
-      log(
-        LogLevel::Debug,
-        &format!(
-          "not a Git repository: {}",
-          String::from_utf8_lossy(&output.stderr).trim()
-        ),
-      );
-      None
-    }
-  };
-  let active = match top {
-    Some(top) => {
-      // Addresses are relative to the top repository; its subfolders are
-      // looked in once its status lists them.
-      with_state(|state| {
-        state.base = Some(top.root.clone());
-        state.repository = Some(top.clone());
-      });
-      repos::add(top.root.clone(), top.git_dir.clone());
-      top
-    }
-    None => {
-      with_state(|state| state.base = Some(path.clone()));
-      repos::discover_subfolders(&path);
-      let Some(first) = repos::git_dirs().into_iter().next() else {
-        with_state(|state| state.base = None);
-        welcome(
-          "The open folder isn't in a Git repository.",
-          &[
-            ("Initialize Repository", "flareite.git.init"),
-            ("Clone Repository", "flareite.git.clone"),
-          ],
-        );
+  with_state(|state| {
+    state.folder = Some(path.clone());
+    state.folders = trusted.clone();
+  });
+  for (index, folder) in trusted.iter().enumerate() {
+    match find_repositories(folder, index == 0) {
+      Ok(()) => {}
+      Err(ProcessError::NotFound(reason)) => return report_missing(&reason),
+      Err(error) => {
+        log(LogLevel::Warn, &format!("git rev-parse failed: {error:?}"));
         return;
-      };
-      let first = Repository {
-        root: first.0,
-        git_dir: first.1,
-      };
-      with_state(|state| state.repository = Some(first.clone()));
-      first
+      }
     }
-  };
+  }
+  let active = with_state(|state| state.repository.clone()).or_else(|| {
+    let (root, git_dir) = repos::git_dirs().into_iter().next()?;
+    let first = Repository { root, git_dir };
+    with_state(|state| state.repository = Some(first.clone()));
+    Some(first)
+  });
+  if active.is_none() {
+    with_state(|state| state.base = None);
+    welcome(
+      if trusted.len() > 1 {
+        "None of the open folders is in a Git repository."
+      } else {
+        "The open folder isn't in a Git repository."
+      },
+      &[
+        ("Initialize Repository", "flareite.git.init"),
+        ("Clone Repository", "flareite.git.clone"),
+      ],
+    );
+    return;
+  }
   let _ = active;
   let flags = vec!["repository".to_owned()];
   let _ = views::set_flags(COMMITS, &flags);
@@ -508,6 +486,52 @@ fn start() {
   remote::schedule_autofetch();
   stash::load();
   timeline::load();
+}
+
+/// Finds the repositories of an open folder: the one it's in, else those in
+/// its top subfolders. The `first` folder's sets what addresses are
+/// relative to: its repository's top folder, else itself.
+fn find_repositories(path: &str, first: bool) -> Result<(), ProcessError> {
+  // Watch the folder in any case: `git init`, or a clone into it, makes it
+  // a repository.
+  watch(path);
+  let output = run_git(
+    &args(&["rev-parse", "--show-toplevel", "--absolute-git-dir"]),
+    &options(path),
+  )?;
+  let text = String::from_utf8_lossy(&output.stdout);
+  let mut lines = text.lines();
+  match (output.exit_code, lines.next(), lines.next()) {
+    (Some(0), Some(root), Some(git_dir)) => {
+      let top = Repository {
+        root: platform_path(root.trim(), path),
+        git_dir: platform_path(git_dir.trim(), path),
+      };
+      // Addresses are relative to the top repository; its subfolders are
+      // looked in once its status lists them.
+      if first {
+        with_state(|state| {
+          state.base = Some(top.root.clone());
+          state.repository = Some(top.clone());
+        });
+      }
+      repos::add(top.root, top.git_dir);
+    }
+    _ => {
+      log(
+        LogLevel::Debug,
+        &format!(
+          "not a Git repository: {}",
+          String::from_utf8_lossy(&output.stderr).trim()
+        ),
+      );
+      if first {
+        with_state(|state| state.base = Some(path.to_owned()));
+      }
+      repos::discover_subfolders(path);
+    }
+  }
+  Ok(())
 }
 
 fn set_changes_flags() {
@@ -572,6 +596,15 @@ fn spawn(job: Job, args: &[String], cwd: &str, stdin: Option<Vec<u8>>) -> bool {
     }
     Err(ProcessError::NotFound(reason)) => {
       report_missing(&reason);
+      false
+    }
+    // Its folder isn't trusted (yet, or no longer, as folders changed
+    // while it waited): Git starts again when trust changes.
+    Err(ProcessError::Untrusted) => {
+      log(
+        LogLevel::Info,
+        &format!("not running git in {cwd}: the folder isn't trusted"),
+      );
       false
     }
     Err(problem) => {

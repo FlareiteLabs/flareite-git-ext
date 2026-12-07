@@ -69,13 +69,21 @@ pub fn base() -> Option<String> {
 }
 
 /// A repository's place under the base folder, as an address prefix:
-/// empty for the top one, else `sub/`.
+/// empty for the top one, else `sub/`. A repository in another open folder
+/// (of a workspace) has its absolute path, with `/`.
 fn prefix(root: &str) -> String {
-  base()
-    .and_then(|base| relative_path(&base, root))
-    .filter(|relative| !relative.is_empty())
-    .map(|relative| format!("{relative}/"))
-    .unwrap_or_default()
+  match base().and_then(|base| relative_path(&base, root)) {
+    Some(relative) if relative.is_empty() => String::new(),
+    Some(relative) => format!("{relative}/"),
+    None if base().is_some() => format!("{}/", root.replace('\\', "/").trim_end_matches('/')),
+    None => String::new(),
+  }
+}
+
+/// Whether an address's path is absolute (`/x` or `C:/x`), as a
+/// repository's outside the base folder is.
+fn is_absolute_address(path: &str) -> bool {
+  path.starts_with('/') || path.as_bytes().get(1) == Some(&b':')
 }
 
 /// The active repository's prefix, for the addresses `diff.rs` makes.
@@ -110,11 +118,15 @@ pub fn repo_of(path: &str) -> Option<Repository> {
 pub fn resolve(path: &str) -> Option<(String, String)> {
   let base = base()?;
   let folder = with_state(|state| state.folder.clone())?;
-  let absolute = format!(
-    "{base}{}{}",
-    if backslashes(&folder) { "\\" } else { "/" },
+  let absolute = if is_absolute_address(path) {
     platform_path(path, &folder)
-  );
+  } else {
+    format!(
+      "{base}{}{}",
+      if backslashes(&folder) { "\\" } else { "/" },
+      platform_path(path, &folder)
+    )
+  };
   let repo = repo_of(&absolute)?;
   let relative = relative_path(&repo.root, &absolute)?;
   Some((repo.root, relative))
@@ -155,8 +167,9 @@ pub fn add(root: String, git_dir: String) -> bool {
     return false;
   }
   log(LogLevel::Info, &format!("repository at {root} ({git_dir})"));
-  let folder = with_state(|state| state.folder.clone()).unwrap_or_default();
-  if !is_within(&git_dir, &folder) {
+  // Git folders inside an open folder are watched with it.
+  let folders = with_state(|state| state.folders.clone());
+  if !folders.iter().any(|folder| is_within(&git_dir, folder)) {
     crate::watch(&git_dir);
   }
   with_state(|state| state.repos.push(Repo::new(root.clone(), git_dir)));

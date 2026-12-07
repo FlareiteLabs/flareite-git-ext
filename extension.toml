@@ -1,6 +1,6 @@
 id = "flareite.git"
 name = "Git"
-version = "1.0.0"
+version = "1.1.0"
 description = "Source control with Git: stage, commit, and browse history; see changes side by side; file status in the explorer; the current branch."
 author = "Flareite"
 icon = "icon.svg"
