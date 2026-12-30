@@ -1,19 +1,39 @@
 //! The File History view: for the file in the editor in use, its changes
 //! not committed yet, then the commits that changed it (following renames),
 //! newest first. Each opens what it changed in the file.
+//!
+//! `git log --follow` can take seconds in a large repository, and the
+//! extension answers the editor (diff tabs' texts, change markers) one
+//! call at a time. So it runs in the background, a moment after the active
+//! file settles, one at a time: switching through tabs lists only the last.
 
+use flareite_extension_api::processes::{ProcessError, ProcessOutput};
+use flareite_extension_api::timers;
 use flareite_extension_api::types::LogLevel;
 use flareite_extension_api::views::{self, Expansion, ItemIcon, TreeItem, Welcome};
 use flareite_extension_api::workbench;
 
 use crate::history::parse_name_status;
-use crate::{args, is_within, log, relative_path, repository, run_git, with_state};
+use crate::{Job, args, is_within, log, relative_path, repository, spawn, with_state};
 
 pub const FILE_HISTORY: &str = "file-history";
 /// Most commits listed.
 const LIMIT: usize = 100;
 /// `git log`'s format for [`parse`]; with `-z --name-status`.
 pub const FORMAT: &str = "--format=%x1e%H%x1f%an%x1f%ar%x1f%s";
+/// How long the active file stays before its history is listed.
+const SETTLE_MS: u32 = 150;
+
+/// Listing the history in the background.
+#[derive(Default)]
+pub struct TimelineState {
+  /// Waiting for the active file to settle.
+  timer: Option<u64>,
+  /// A `git log` is running.
+  running: bool,
+  /// Asked for again while it ran: list again when it's done.
+  stale: bool,
+}
 
 /// A commit that changed the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,8 +131,34 @@ fn show(items: &[TreeItem], welcome: Option<&str>) {
   let _ = views::set_welcome(FILE_HISTORY, welcome.as_ref());
 }
 
-/// Lists the history of the file in the editor in use.
+/// Lists the history of the file in the editor in use, a moment later.
 pub fn load() {
+  if let Some(timer) = with_state(|state| state.timeline.timer.take()) {
+    timers::clear_timer(timer);
+  }
+  match timers::set_timer(SETTLE_MS) {
+    Ok(timer) => with_state(|state| state.timeline.timer = Some(timer)),
+    Err(_) => start(),
+  }
+}
+
+/// A timer ran out: whether it was the File History's.
+pub fn timer_fired(fired: u64) -> bool {
+  if with_state(|state| state.timeline.timer) != Some(fired) {
+    return false;
+  }
+  with_state(|state| state.timeline.timer = None);
+  start();
+  true
+}
+
+/// Starts listing the active file's history, or, if a listing is running,
+/// lists again after it.
+fn start() {
+  if with_state(|state| state.timeline.running) {
+    with_state(|state| state.timeline.stale = true);
+    return;
+  }
   let Some((root, _)) = repository() else {
     return show(&[], None);
   };
@@ -126,7 +172,11 @@ pub fn load() {
     return show(&[], None);
   };
   let count = format!("-n{LIMIT}");
-  let listed = run_git(
+  let started = spawn(
+    Job::Timeline {
+      root: root.clone(),
+      relative: relative.clone(),
+    },
     &args(&[
       "--no-optional-locks",
       "log",
@@ -138,9 +188,25 @@ pub fn load() {
       "--",
       &relative,
     ]),
-    &crate::options(&root),
+    &root,
+    None,
   );
-  let entries = match listed {
+  if started {
+    with_state(|state| state.timeline.running = true);
+  }
+}
+
+/// A file's `git log` ended: shows it, unless the view was asked for again
+/// meanwhile (another file, say), which lists again instead.
+pub fn finished(root: &str, relative: &str, outcome: Result<ProcessOutput, ProcessError>) {
+  let stale = with_state(|state| {
+    state.timeline.running = false;
+    std::mem::take(&mut state.timeline.stale)
+  });
+  if stale || repository().is_none_or(|(active, _)| active != root) {
+    return start();
+  }
+  let entries = match outcome {
     Ok(output) if output.exit_code == Some(0) => parse(&output.stdout),
     _ => Vec::new(),
   };
@@ -158,10 +224,7 @@ pub fn load() {
       Some("The file has no history: Git doesn't track it yet."),
     );
   }
-  show(
-    &items(uncommitted.then_some(relative.as_str()), &entries),
-    None,
-  );
+  show(&items(uncommitted.then_some(relative), &entries), None);
 }
 
 #[cfg(test)]

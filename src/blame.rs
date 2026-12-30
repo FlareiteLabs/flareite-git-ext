@@ -7,7 +7,8 @@
 //! for the document's version and read again, in the background, when the
 //! cursor moves to another line of a newer version. The extension has no
 //! clock, so "3 days ago" is counted from the time Git gives for a new
-//! commit (`git var GIT_COMMITTER_IDENT`).
+//! commit (`git var GIT_COMMITTER_IDENT`, run in the background after the
+//! blame), whose email also says which commits are "You".
 
 use std::collections::HashMap;
 
@@ -17,7 +18,7 @@ use flareite_extension_api::processes::{ProcessError, ProcessOutput};
 use flareite_extension_api::types::{ConfigValue, DocumentId, StatusItem};
 use flareite_extension_api::workbench::{self, LineAnnotation};
 
-use crate::{Job, args, options, relative_path, run_git, spawn, with_state};
+use crate::{Job, args, relative_path, spawn, with_state};
 
 /// Larger documents aren't blamed.
 const MAX_LINES: u32 = 50_000;
@@ -231,12 +232,14 @@ fn update() {
   if info.line_count > MAX_LINES {
     return clear();
   }
+  // Read, and not still waiting for the time to count from.
   let fresh = with_state(|state| {
-    state
-      .blame
-      .documents
-      .get(&document)
-      .is_some_and(|blame| blame.version == info.version)
+    state.blame.running.get(&document) != Some(&info.version)
+      && state
+        .blame
+        .documents
+        .get(&document)
+        .is_some_and(|blame| blame.version == info.version)
   });
   if !fresh {
     if with_state(|state| state.blame.shown != Some(document)) {
@@ -346,21 +349,21 @@ fn start(document: DocumentId, version: u64, line_count: u32, path: &str) {
   }
 }
 
-/// Git's time now, from the identity a new commit would get.
-fn now(root: &str) -> i64 {
-  run_git(&args(&["var", "GIT_COMMITTER_IDENT"]), &options(root))
-    .ok()
-    .and_then(|output| {
-      let text = String::from_utf8_lossy(&output.stdout).into_owned();
-      text.trim().rsplit(' ').nth(1)?.parse().ok()
-    })
-    .unwrap_or(0)
-}
-
-fn me(root: &str) -> Option<String> {
-  let output = run_git(&args(&["config", "user.email"]), &options(root)).ok()?;
-  let email = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-  (output.exit_code == Some(0) && !email.is_empty()).then_some(email)
+/// Git's time now and the user's email, from the identity a new commit
+/// would get (`Name <email> 1700000000 +0100`).
+pub fn identity(stdout: &str) -> (i64, Option<String>) {
+  let text = stdout.trim();
+  let now = text
+    .rsplit(' ')
+    .nth(1)
+    .and_then(|time| time.parse().ok())
+    .unwrap_or(0);
+  let me = text
+    .rsplit_once('>')
+    .and_then(|(before, _)| before.rsplit_once('<'))
+    .map(|(_, email)| email.trim().to_owned())
+    .filter(|email| !email.is_empty());
+  (now, me)
 }
 
 pub fn finished(
@@ -369,7 +372,6 @@ pub fn finished(
   root: &str,
   outcome: Result<ProcessOutput, ProcessError>,
 ) {
-  with_state(|state| state.blame.running.remove(&document));
   // A file Git doesn't track has none: kept empty, so it isn't asked again.
   let (lines, commits) = match outcome {
     Ok(output) if output.exit_code == Some(0) => parse(&String::from_utf8_lossy(&output.stdout)),
@@ -379,10 +381,51 @@ pub fn finished(
     version,
     lines,
     commits,
-    now: now(root),
-    me: me(root),
+    now: 0,
+    me: None,
   };
+  let needs_identity = !blame.commits.is_empty();
   with_state(|state| state.blame.documents.insert(document, blame));
+  // Shown once the time is known, to count "3 days ago" from; the document
+  // is still being blamed until then.
+  if needs_identity
+    && spawn(
+      Job::BlameIdentity { document, version },
+      &args(&["var", "GIT_COMMITTER_IDENT"]),
+      root,
+      None,
+    )
+  {
+    return;
+  }
+  shown(document);
+}
+
+/// The identity a new commit would get, for a document's blame.
+pub fn identity_finished(
+  document: DocumentId,
+  version: u64,
+  outcome: Result<ProcessOutput, ProcessError>,
+) {
+  if let Ok(output) = outcome
+    && output.exit_code == Some(0)
+  {
+    let (now, me) = identity(&String::from_utf8_lossy(&output.stdout));
+    with_state(|state| {
+      if let Some(blame) = state.blame.documents.get_mut(&document)
+        && blame.version == version
+      {
+        blame.now = now;
+        blame.me = me;
+      }
+    });
+  }
+  shown(document);
+}
+
+/// A document's blame is read: shows it if the cursor is in it.
+fn shown(document: DocumentId) {
+  with_state(|state| state.blame.running.remove(&document));
   let current = with_state(|state| state.blame.cursor.is_some_and(|(at, _)| at == document));
   if current {
     update();
@@ -410,6 +453,16 @@ filename f.txt\n\tthree\n"
     assert_eq!(commits[0].time, 1_700_000_000);
     assert_eq!(commits[0].summary, "First");
     assert!(commits[1].uncommitted());
+  }
+
+  #[test]
+  fn the_identity_gives_the_time_and_email() {
+    assert_eq!(
+      identity("Ada Lovelace <ada@example.com> 1700000000 +0100\n"),
+      (1_700_000_000, Some("ada@example.com".into()))
+    );
+    assert_eq!(identity("Someone <> 5 +0000"), (5, None));
+    assert_eq!(identity(""), (0, None));
   }
 
   #[test]

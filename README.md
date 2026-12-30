@@ -53,7 +53,11 @@ changed. Dropping asks first.
 
 **File History** follows the file you're editing: its changes not committed yet, then the
 commits that changed it, newest first and across renames. Click one to see what it changed in
-the file.
+the file. It's listed in the background a moment after you settle on a file, so switching tabs
+never waits for it.
+
+Changes to files your `.gitignore` leaves out, such as a build's output, don't make Git look at
+the repository again (extension API 2.8).
 
 **Git: Clone…** asks for a repository's address and a folder to put it in, clones it (signing in
 if needed), and offers to open it. It's also on Source Control's welcome when no repository is

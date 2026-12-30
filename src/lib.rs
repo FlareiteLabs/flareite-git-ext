@@ -98,6 +98,17 @@ enum Job {
     version: u64,
     root: String,
   },
+  /// The time and email a new commit would get, for a blame read (see
+  /// `blame.rs`).
+  BlameIdentity {
+    document: DocumentId,
+    version: u64,
+  },
+  /// The File History view's `git log` of a file.
+  Timeline {
+    root: String,
+    relative: String,
+  },
 }
 
 /// A command that changes the repository.
@@ -198,6 +209,8 @@ struct State {
   base: Option<String>,
   /// Blame of documents, and what's shown of it.
   blame: blame::BlameState,
+  /// Loading the File History view.
+  timeline: timeline::TimelineState,
   /// The Changes view lists only some of the changes.
   too_many_changes: bool,
 }
@@ -543,8 +556,10 @@ fn set_changes_flags() {
   let _ = views::set_flags(CHANGES, &flags);
 }
 
+/// Watches without what `.gitignore` leaves out: a build writing thousands
+/// of files changes nothing Git shows.
 fn watch(path: &str) {
-  match workspace::watch(path) {
+  match workspace::watch_unignored(path) {
     Ok(id) => with_state(|state| state.watches.push(id)),
     Err(error) => log(LogLevel::Warn, &format!("can't watch {path}: {error:?}")),
   }
@@ -639,6 +654,10 @@ fn job_finished(finished: FinishedProcess) {
       version,
       root,
     } => blame::finished(document, version, &root, finished.outcome),
+    Job::BlameIdentity { document, version } => {
+      blame::identity_finished(document, version, finished.outcome);
+    }
+    Job::Timeline { root, relative } => timeline::finished(&root, &relative, finished.outcome),
   }
 }
 
@@ -2177,7 +2196,11 @@ impl Extension for Git {
       Event::ProcessFinished(finished) => job_finished(finished),
       Event::FilesChanged(changes) => files_changed(changes),
       Event::PromptAnswered(answer) => answered(answer),
-      Event::TimerFired(timer) => remote::autofetch(timer),
+      Event::TimerFired(timer) => {
+        if !timeline::timer_fired(timer) {
+          remote::autofetch(timer);
+        }
+      }
       Event::ViewItemExpanding(expanding) => match expanding.view.as_str() {
         COMMITS => expand_commit(expanding),
         stash::STASHES => stash::expand(expanding),
